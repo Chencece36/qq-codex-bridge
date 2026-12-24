@@ -1,0 +1,15 @@
+[Unit]
+Description=QQ private chat bridge
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/qq-codex-bridge
+ExecStart=%h/qq-codex-bridge/.venv/bin/python -I -B qq-muse-relay/front/qq_front.py
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

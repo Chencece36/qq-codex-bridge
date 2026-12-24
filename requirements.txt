@@ -1,0 +1,2 @@
+# Linux QQ gateway only. Other runtime components use the Python standard library.
+websocket-client>=1.8,<2
