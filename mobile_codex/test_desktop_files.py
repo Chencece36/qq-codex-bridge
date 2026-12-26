@@ -25,7 +25,7 @@ def test_ranking_and_eligibility(tmp_path):
     paths = [new(tmp_path, "project/outputs/" + name) for name in
              ("memo.md", "handbook.docx", "handbook.pdf", "slide.pptx", "draft.pdf", "example.zip")]
     body = " ".join("[open](%s)" % p.as_posix() for p in paths)
-    assert [Path(x["path"]) for x in select(tmp_path, body)] == [paths[2], paths[3]]
+    assert [Path(x["path"]) for x in select(tmp_path, body)] == [paths[2], paths[3], paths[0]]
     assert not files.select(tmp_path, body, time.time()+1, time.time()+3)
     assert not files.select(tmp_path, body, None, time.time()+3)
     for p in paths[-2:]:

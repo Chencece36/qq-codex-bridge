@@ -1,0 +1,4 @@
+# Optional Windows attachment verification. Install in the worker Python environment.
+Pillow>=10
+pypdf>=5
+defusedxml>=0.7.1

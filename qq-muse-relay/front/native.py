@@ -95,7 +95,7 @@ def _part(url, stream, size):
     return digest.hexdigest()
 
 
-def _multipart(post, base, f, size, name):
+def _multipart(post, base, f, size, name, file_type=4):
     # QQ requires these three legacy checksums for negotiation. Integrity at both
     # private storage endpoints is checked separately using the full SHA-256 digest.
     md5 = hashlib.md5(usedforsecurity=False)
@@ -108,7 +108,7 @@ def _multipart(post, base, f, size, name):
         prefix.update(buf[:remaining])
         remaining = max(0, remaining - len(buf))
     f.seek(0)
-    plan = post(base + "/upload_prepare", dict(file_name=name, file_type=4, file_size=size,
+    plan = post(base + "/upload_prepare", dict(file_name=name, file_type=file_type, file_size=size,
                 md5=md5.hexdigest(), sha1=sha1.hexdigest(), md5_10m=prefix.hexdigest()))
     uid, block = plan["upload_id"], int(plan["block_size"])
     store.check(isinstance(uid, str) and uid and 0 < block <= store.MAX)
@@ -130,17 +130,36 @@ def _multipart(post, base, f, size, name):
     return post(base + "/files", {"upload_id": uid})
 
 
+def _media_type(name, size, stream):
+    """Preview only supported formats whose signature matches the verified original."""
+    ext = name.rsplit(".", 1)[-1].lower()
+    head = stream.read(16)
+    stream.seek(0)
+    if ext == "mp4":
+        store.check(head[4:8] == b"ftyp")
+        return 2
+    signatures = {"jpg": (b"\xff\xd8\xff",), "jpeg": (b"\xff\xd8\xff",),
+                  "png": (b"\x89PNG\r\n\x1a\n",), "gif": (b"GIF87a", b"GIF89a")}
+    if ext in signatures and size <= 30 * 1024**2:
+        store.check(head.startswith(signatures[ext]))
+        return 1
+    return 4
+
+
 def upload(post, base, bubble):
     store.check(bubble.get("type") == "file" and set(bubble) == {"type", "upload_id", "filename"})
     with store.verified(store.home() / "outbox-media", bubble["upload_id"]) as (item, stream):
         name = item["filename"]
         store.check(bubble["filename"] == name)
+        kind = _media_type(name, item["size"], stream)
         if item["size"] < INLINE:
             data = base64.b64encode(stream.read()).decode("ascii")
-            result = post(base + "/files", dict(file_name=name, file_type=4, file_data=data,
-                                                srv_send_msg=False))
+            payload = dict(file_type=kind, file_data=data, srv_send_msg=False)
+            if kind == 4:
+                payload["file_name"] = name
+            result = post(base + "/files", payload)
         else:
-            result = _multipart(post, base, stream, item["size"], name)
+            result = _multipart(post, base, stream, item["size"], name, kind)
         info = result.get("file_info")
         store.check(isinstance(info, str) and info)
         return info

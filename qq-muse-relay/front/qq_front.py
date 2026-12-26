@@ -187,6 +187,7 @@ def cleanup():
 
 
 def drain(sender):
+    processed = False
     out = store.home() / "outbox"
     out.mkdir(mode=0o700, exist_ok=True)
     for source in sorted(out.glob("qq-*.json"), key=lambda p: p.lstat().st_mtime_ns):
@@ -203,10 +204,26 @@ def drain(sender):
             store.check(not active.is_symlink() and active.stat().st_size <= 128 * 1024)
             sender.send(json.loads(active.read_bytes()))
             ok = True
+        except (OSError, http.client.HTTPException) as exc:
+            # The remote end may already have accepted the message. An unknown
+            # receipt is durable and never retried, even after a process restart.
+            print("QQ delivery unconfirmed", type(exc).__name__, file=sys.stderr)
+            ok = None
         except Exception as exc:
             print("QQ delivery failed", type(exc).__name__, file=sys.stderr)
             ok = False
-        _settle(active, out / ("sent" if ok else "failed"), source.name, ok)
+        _settle(active, out / ("failed" if ok is False else "sent"), source.name, ok)
+        processed = True
+    return processed
+
+
+def pump(sender):
+    """Advance ordered jobs after a receipt even if the worker went offline."""
+    if drain(sender) and not sender.core.muse_only:
+        import server
+        server.try_flush(receipts=True)
+        # The next attachment only becomes eligible after the receipt is committed.
+        server.try_flush()
 
 
 class Gateway:
@@ -326,7 +343,7 @@ def main():
     with (home / "gateway.lock").open("ab") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         sender = Sender(core)
-        actions = [(cleanup, 300), (lambda: drain(sender), .4),
+        actions = [(cleanup, 300), (lambda: pump(sender), .4),
                    (lambda: muse.download_one(core.owner_id, native.download), 1)]
         if not core.muse_only:
             import server

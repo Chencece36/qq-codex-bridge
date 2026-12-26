@@ -137,7 +137,7 @@ def _validate(msg):
 
 
 def _file_route(con, msg, route):
-    """Reserve the hash and a file slot in the same transaction as its one notice."""
+    """Reserve the content hash in the same transaction as its one notice."""
     parent, item = msg["parent"], msg["artifact"]
     row = con.execute("""SELECT n.route,n.state FROM desktop_events d
         JOIN notices n ON n.token='result-desktop-'||d.event
@@ -149,11 +149,9 @@ def _file_route(con, msg, route):
         raise Rejected("parent_pending")
     if row["state"] != "sent":
         raise Rejected("parent_not_delivered")
-    files = con.execute("SELECT sha256 FROM desktop_files WHERE parent=?", (parent,)).fetchall()
-    if any(f["sha256"] == item["sha256"] for f in files):
+    if con.execute("SELECT 1 FROM desktop_files WHERE parent=? AND sha256=?",
+                   (parent, item["sha256"])).fetchone():
         raise Rejected("duplicate_artifact")
-    if len(files) >= 2:
-        raise Rejected("artifact_limit")
     con.execute("INSERT INTO desktop_files VALUES(?,?,?)", (msg["event"], parent, item["sha256"]))
     route.update(file_parent=parent, artifact=item)
 

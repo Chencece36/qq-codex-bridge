@@ -46,13 +46,15 @@ def _snapshot(db, session):
                 SELECT call_id, turn FROM local_questions WHERE session=?
                 ORDER BY created DESC, rowid DESC LIMIT 1
             )
-            SELECT q.event, q.idx, q.title, q.status, q.answer, q.expires, q.consumed
+            SELECT q.event, q.call_id, q.idx, q.title, q.status, q.answer, q.expires, q.consumed
             FROM local_questions AS q JOIN latest AS l
               ON q.call_id=l.call_id AND q.turn IS l.turn
             WHERE q.session=? ORDER BY q.idx, q.rowid
         """, (session, session)).fetchall()
         if not rows:
             return _result("no_question" if online else "offline")
+        if str(rows[0]["call_id"]).startswith("dualui_"):
+            return _result("linked_card")
         live = [row for row in rows if row["status"] != "closed" and row["expires"] > now]
         if not live:
             return _result("closed" if all(r["status"] == "closed" for r in rows) else "expired")

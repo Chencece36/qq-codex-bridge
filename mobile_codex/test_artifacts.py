@@ -50,8 +50,8 @@ def test_only_explicit_named_deliverables(job):
         path.write_bytes(path.name.encode())
     answer = "成果 [下载](" + first.as_posix().replace(" ", "%20") + ")\n"
     answer += "「报告 最终版 (1).docx」\n成品/图表.png\n另一个成品.txt"
-    assert job.run(answer) == [meta(p.name, p.name.encode()) for p in files[:2]]
-    assert len(job.calls) == 2 and not any(p.exists() for p in job.calls)
+    assert job.run(answer) == [meta(p.name, p.name.encode()) for p in files[:3]]
+    assert len(job.calls) == 3 and not any(p.exists() for p in job.calls)
 
 
 def test_plain_path_and_nested_kept(job):
@@ -83,7 +83,7 @@ def test_reject_hardlinks_and_oversized_results(job):
     (job.work / "result.pdf").hardlink_to(target)
     with (job.work / "too-big.mp4").open("wb") as f:
         f.truncate(a.LIMIT + 1)
-    assert job.run("result.pdf too-big.mp4") == []
+    assert job.run("result.pdf\ntoo-big.mp4") == []
     assert job.calls == []
 
 
@@ -156,3 +156,41 @@ def test_private_native_bubble(monkeypatch, tmp_path):
                 {"filename": "../private.txt"}, {"delivery": "link"}, {"upload_id": "../file"}):
         with pytest.raises(ValueError):
             a.bubble(dict(item, **bad), tmp_path)
+
+
+@pytest.mark.parametrize("sample", [
+    "不要发送 [图](report.pdf)",
+    "这份 [文件](report.pdf) 不用回传",
+    "示例：[文件](report.pdf)",
+    "输入：[文件](report.pdf)",
+    "[输入文件](report.pdf)",
+    "输入文件：report.pdf",
+    "do not send: report.pdf",
+    "仅供参考 report.pdf",
+    "执行 cat report.pdf",
+    "\x60[下载](report.pdf)\x60",
+    '\x60:codex-file-citation{purpose="output" path="report.pdf"}\x60',
+    "    report.pdf",
+    "~~~\nreport.pdf\n~~~",
+    "\x60\x60\x60\x60md\n\x60\x60\x60\nreport.pdf\n\x60\x60\x60\x60",
+    "[附件][item]\n~~~\n[item]: report.pdf\n~~~",
+    "[report.pdf](https://example.org/different.pdf)",
+])
+def test_example_and_exclusion_never_stage(job, sample):
+    (job.work / "report.pdf").write_bytes(b"synthetic")
+    assert job.run(sample) == [] and not job.calls
+
+
+def test_output_formats_and_fallback(job, monkeypatch):
+    names = ["报告.png", "报告.pdf", "结果.xlsx", "清单.csv"]
+    for name in names:
+        (job.work/name).write_bytes(name.encode())
+    answer = "报告.png\n报告.pdf\n结果.xlsx\n附件：\x60清单.csv\x60\n[清单](清单.csv)"
+    assert [x["filename"] for x in job.run(answer)] == names[1:]
+    failures = []
+    def check(path, digest):
+        if path.suffix == ".pdf":
+            raise ValueError("rejected")
+    sent = a.stage_results(JID, True, answer, verify_copy=check, on_error=lambda *f: failures.append(f))
+    assert not failures
+    assert [x["filename"] for x in sent] == [names[0], *names[2:]]

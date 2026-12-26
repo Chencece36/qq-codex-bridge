@@ -58,6 +58,116 @@ class GatewayTests(unittest.TestCase):
         self.msg = {"id": "synthetic", "content": "Codex 状态", "author": {"user_openid": "fixture"},
                     "timestamp": datetime.now(timezone.utc).isoformat()}
 
+    def test_receipt_driven_batch_finishes_with_worker_disconnected(self):
+        """A lost SSH response must neither repeat the job nor strand its files."""
+        self.bot.proactive = True
+        self.sender.max_replies = 3
+        self.sender.proactive = True
+        payloads = [f"measurement {i}".encode() for i in range(14)]
+        items = []
+        for i,data in enumerate(payloads):
+            rec = store.stage(self.home / "outbox-media", f"file{i}.txt", io.BytesIO(data))
+            items.append({k:rec[k] for k in ("filename", "size", "upload_id", "sha256")})
+        def post(path,body):
+            self.assertTrue(path.startswith("/v2/users/fixture/"))
+            return {"file_info":"synthetic"} if path.endswith("/files") else {}
+        self.sender._post.side_effect = post
+        self.bot.dispatch("C2C_MESSAGE_CREATE", dict(self.msg, content="Codex 整理结果"))
+        front.pump(self.sender)
+        worker = "b" * 32
+        jid = self.server.exchange({"worker":worker})["job"]["id"]
+        msg = dict(worker=worker, complete=dict(id=jid,ok=True,text="整理完成",files=items+[items[1]]))
+        self.assertEqual(self.server.exchange(msg),self.server.exchange(msg))
+        self.server.flush()
+        # The Windows worker makes no further calls.
+        for _ in range(20):
+            front.pump(self.sender)
+        states=self.server.report()["notices"]
+        self.assertEqual(states, {"sent":16})
+        calls = [call.args for call in self.sender._post.call_args_list]
+        uploads = [base64.b64decode(b["file_data"]) for path,b in calls if path.endswith("/files")]
+        self.assertEqual(uploads,payloads)
+        msgs = [b for path,b in calls if path.endswith("/messages")]
+        self.assertEqual([m.get("msg_seq") for m in msgs[:3]], [1,2,3])
+        self.assertTrue(all("msg_id" not in m and "msg_seq" not in m for m in msgs[3:]))
+        self.assertFalse(list((self.home/"outbox").glob("qq-*.json")))
+
+    def test_desktop_preview_and_text_are_delivered_to_owner_once(self):
+        import desktop_relay as desk
+        import desktop_watch as watch
+        import desktop_files as files
+        import artifacts
+        from types import SimpleNamespace
+
+        self.sender.proactive = True
+        self.sender._post.side_effect = lambda path, body: (
+            {"file_info":"synthetic"} if path.endswith("/files") else {})
+        project = self.home / "project"
+        project.mkdir()
+        paths = [project / f"record{i}.txt" for i in range(5)]
+        for i, path in enumerate(paths):
+            path.write_text(f"series {i}",encoding="utf-8")
+        body = ('**测量结束**\n:codex-annotation{index="1" id="sample"} 数据齐全。\n'
+                + "\n".join(f"[下载]({p.as_posix()})" for p in paths))
+        picked = files.select(project,body,time.time()-5,time.time()+2)
+        self.assertEqual(len(picked),5)
+        def upload(src):
+            with src.open("rb") as f:
+                return store.stage(self.home / "outbox-media", src.name, f)
+        monitor = watch.Monitor(self.home/"local")
+        q = files.Transfers()
+        client = SimpleNamespace(request=desk.exchange)
+        event = dict(kind="complete",session_id="session",turn_id="task",text=body,files=picked)
+        try:
+            with patch.dict(os.environ,CODEX_BRIDGE_ATTACHMENTS="1"), patch.object(artifacts,"_upload",upload):
+                monitor.ingest([event])
+                for _ in range(len(picked)+1):
+                    q.tick(monitor.db, lambda _:None)
+                    if q.active:
+                        q.active[1].result(timeout=20)
+                        q.tick(monitor.db, lambda _:None)
+                    monitor.deliver(client,monitor.due())
+                    front.pump(self.sender)
+                    with monitor.db:
+                        monitor.db.execute("UPDATE outgoing SET due=0")
+                    monitor.deliver(client,monitor.due())
+                monitor.ingest([event])
+                self.assertIsNone(monitor.due())
+                self.assertIsNone(monitor.db.execute("SELECT 1 FROM pending_files").fetchone())
+        finally:
+            q.pool.shutdown()
+            monitor.db.close()
+        calls = [call.args for call in self.sender._post.call_args_list]
+        self.assertEqual(len(calls),11)
+        text = calls[0][1]["content"]
+        self.assertIn("测量结束\n数据齐全。", text)
+        for raw in ("**","codex-annotation","sample",str(project),"未发送"):
+            self.assertNotIn(raw,text)
+        self.assertTrue(all(path.startswith("/v2/users/fixture/") and "msg_id" not in payload
+                            for path,payload in calls))
+        self.assertEqual([base64.b64decode(b["file_data"]) for path,b in calls if path.endswith("/files")],
+                         [p.read_bytes() for p in paths])
+
+    def test_native_media_and_opaque_file_handles(self):
+        # A one-pixel PNG with a complete image header and trailer.
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        post = Mock(return_value={"file_info":"handle"})
+        for name,body,kind in (("figure.png",png,1),("plain.txt",b"note",4),
+                               ("clip.mp4",b"\x00\x00\x00\x18ftypisom",2)):
+            record=store.stage(self.home/"outbox-media",name,io.BytesIO(body))
+            bubble=dict(type="file",filename=name,upload_id=record["upload_id"])
+            self.assertEqual(native.upload(post,"/v2/users/fixture",bubble),"handle")
+            sent=post.call_args.args[1]
+            self.assertEqual(sent["file_type"],kind)
+            self.assertEqual(base64.b64decode(sent["file_data"]),body)
+            self.assertEqual("file_name" in sent,kind==4)
+        post.reset_mock()
+        record=store.stage(self.home/"outbox-media","bad.png",io.BytesIO(b"wrong format"))
+        with self.assertRaises(ValueError):
+            native.upload(post,"/v2/users/fixture",dict(type="file",filename="bad.png",upload_id=record["upload_id"]))
+        post.assert_not_called()
+        self.assertEqual(native._media_type("large.png",31*1024**2,io.BytesIO(png)),4)
+
     def test_private_queue_and_duplicate_ingress(self):
         self.bot.dispatch("GROUP_AT_MESSAGE_CREATE", self.msg)
         self.bot.dispatch("C2C_MESSAGE_CREATE", dict(self.msg, author={"user_openid": "stranger"}))
@@ -91,7 +201,10 @@ class GatewayTests(unittest.TestCase):
         front.drain(self.sender)
         front.drain(self.sender)
         self.sender._post.assert_called_once()
-        self.assertEqual(len(list((self.home / "outbox/failed").glob("*.result.json"))), 1)
+        receipt, = (self.home / "outbox/sent").glob("*.result.json")
+        self.assertIsNone(json.loads(receipt.read_text())["ok"])
+        source = self.home / "outbox" / receipt.name.removesuffix(".result.json")
+        self.assertEqual(self.adapter._status(source), "unknown")
 
     def test_muse_is_separate(self):
         with self.assertRaises(ValueError):

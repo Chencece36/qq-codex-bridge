@@ -348,9 +348,9 @@ def test_file_parent_and_dedup(kind, notices):
     assert desk.exchange(file_event(letter="b"))["error"] == "event_mismatch"
     assert desk.exchange(file_event("copy"))["error"] == "duplicate_artifact"
     assert desk.exchange(file_event("out2", letter="b"))["delivery"] == "sent"
-    assert desk.exchange(file_event("out3", letter="c"))["error"] == "artifact_limit"
+    assert desk.exchange(file_event("out3", letter="c"))["delivery"] == "sent"
     assert desk.exchange(file_event("nested", parent="out"))["error"] == "invalid_parent"
-    assert len(notices) == 3 and not server.report()["jobs"]
+    assert len(notices) == 4 and not server.report()["jobs"]
     assert notices[1][1] == dict(channel="qq", owner=OWNER, proactive=True, desktop=True,
                                  file_parent="k", artifact=req["artifact"])
 
@@ -360,9 +360,9 @@ def test_concurrent_file_slots(notices):
     with ThreadPoolExecutor(max_workers=5) as pool:
         responses = list(pool.map(desk.exchange,
             [file_event(str(n), letter=x) for n,x in enumerate("aaabbbccc")]))
-    assert sum(r["ok"] for r in responses) == 2
-    assert len({item[1]["artifact"]["sha256"] for item in notices[1:]}) == 2
-    assert len(notices) == 3
+    assert sum(r["ok"] for r in responses) == 3
+    assert len({item[1]["artifact"]["sha256"] for item in notices[1:]}) == 3
+    assert len(notices) == 4
 
 
 @pytest.mark.parametrize("fields", [

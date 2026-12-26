@@ -24,9 +24,14 @@ $cli = (Resolve-Path -LiteralPath (Read-Host '原生 codex.exe 的绝对路径')
 
 若 VPS 仓库不在 `~/qq-codex-bridge`，同样设置用户变量 `CODEX_BRIDGE_REMOTE_DIR`。需要自定义存储位置时，按执行器说明将 `CODEX_BRIDGE_ROOT`、`CODEX_BRIDGE_STATE`、`CODEX_HOME` 设为绝对路径。临时的 `$env:` 设置不会跨登录保留。
 
-**附件默认关闭。** 允许自动传送符合条件的成品时，执行下方命令。改为 `'0'` 可关闭。该开关同时用于两种组件。压缩文档、图片等可能包含程序无法识别的隐私信息。环境变量改动在下次重新登录后对新进程生效。
+**附件默认关闭。** 允许自动传送符合条件的成品时，先为上述 `pythonw.exe` 同目录的解释器安装并核对依赖，成功后再设置开关。改为 `'0'` 可关闭。该开关同时用于两种组件。压缩文档、图片等可能包含程序无法识别的隐私信息。环境变量改动在下次重新登录后对新进程生效。
 
 ~~~powershell
+$python = Join-Path (Split-Path -Parent $pythonw) 'python.exe'
+& $python -m pip install -r requirements-attachments.txt
+if ($LASTEXITCODE -ne 0) { throw '安装附件依赖失败' }
+& $python -I -B -c "import PIL, pypdf, defusedxml"
+if ($LASTEXITCODE -ne 0) { throw '请检查执行器所在的 Python 环境' }
 [Environment]::SetEnvironmentVariable('CODEX_BRIDGE_ATTACHMENTS', '1', 'User')
 ~~~
 

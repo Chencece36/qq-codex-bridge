@@ -63,12 +63,16 @@ flowchart LR
 1. **准备环境**。Linux VPS 和 Windows 各放一份完整仓库，使用 Python 3.11 或更高版本。Windows 需要 OpenSSH 和可用的本机 Codex CLI。准备有私聊和交互权限的 QQ 机器人、应用配置及本人在该机器人下的用户标识。
 2. **先启动 Linux 网关**。按 [网关说明](qq-muse-relay/README.md) 配置仓库外的私有文件。可参照 [空白示例](deploy/bridge.env.example)。首次启动时网关在空数据目录内绑定角色、应用和用户。桌面主动通知及超出被动回复时限的结果，要求机器人具备主动发送能力，并在配置中设置 `QQ_PROACTIVE=1`。
 3. **连接 Windows 执行器**。按 [执行器说明](mobile_codex/README.md) 配置受信任的 SSH 别名、核验主机指纹和 Codex 可执行文件。先运行 `--check`，再启动执行器。用一条无副作用的文字任务验证排队、选择和返回。
-4. **按需开启桌面监听和附件**。桌面监听器单独运行，首次启动从现有会话的末尾开始。普通问题须由原线程读取答复，参见 [桌面接入示例](deploy/Desktop.md)。明确接受原件经 VPS 和 QQ 传递后，才将 Windows 环境变量 `CODEX_BRIDGE_ATTACHMENTS` 设为 `1`。
+4. **按需开启桌面监听和附件**。桌面监听器单独运行，首次启动从现有会话的末尾开始。普通问题须由原线程读取答复，参见 [桌面接入示例](deploy/Desktop.md)。需要附件时，先在 Windows 执行器所用的 Python 环境运行 `python -m pip install -r requirements-attachments.txt`。明确接受原件经 VPS 和 QQ 传递后，再将环境变量 `CODEX_BRIDGE_ATTACHMENTS` 设为 `1`。
 5. **持续运行**。Windows 可按 [登录自启动](deploy/Windows.md) 分别注册执行器和监听器。Linux 可按实际安装目录修改 [systemd 用户服务示例](deploy/qq-codex-bridge.service)，再安装到用户服务目录。电脑关机、休眠或用户尚未登录时，任务留在 VPS。
 
 ### 附件和长结果
 
-完成答复会分段显示，桌面结果按页确认投递。附件功能默认关闭。开启后，按最终答复明确引用的成品筛选，每次最多两件，每件最多 100 MiB。优先 PDF、常用办公文档和图片。桌面 Markdown 可以 TXT 副本发送。文件名前的编号和任务一致，电脑上的原件保留原名。脚本、压缩包和不支持的模型文件留在本机。自动筛选不能识别所有敏感内容，详见[数据边界](SECURITY.md)。
+手机端会去掉 Codex 批注标记、普通加粗符号和无法打开的本地路径，保留正文、常规网页链接和代码示例。桌面长答复逐页确认投递。手机发起的独立任务可用 `Codex 结果 编号 页码` 翻页。原会话和本机结果不被改写。
+
+自动附件默认关闭。开启后，在最终答复里逐项写明本次交付的文件，例如每行一个 `[下载报告](成果/报告.pdf)`。每批不设固定件数，单件最多 100 MiB。同轮同名的多个格式只选一份，优先 PDF。要分别发送的版本请使用不同的主文件名。系统会校验副本，并按回执依次投递。常见图片可直接预览，其他受支持的原件走 QQ 原生文件或视频消息。桌面的 Markdown 以 TXT 副本发送。
+
+发送仍受 QQ 账号权限、被动回复额度及暂存容量约束。VPS 收件区和发件区各限 1 GiB，文件句柄有效期为 24 小时。脚本、压缩包等未列入支持范围的文件留在本机。详见[附件规则与升级方法](mobile_codex/README.md#附件回传)和[数据边界](SECURITY.md)。
 
 ### 可选的第二个助手
 
@@ -79,7 +83,7 @@ flowchart LR
 在干净的开发环境中，从仓库根目录执行。测试使用临时目录、合成事件和模拟传输。
 
 ~~~sh
-python -m pip install pytest
+python -m pip install pytest -r requirements-attachments.txt
 python -B -m pytest -p no:cacheprovider -q mobile_codex
 python -I -B qq-muse-relay/test_gateway.py
 ~~~

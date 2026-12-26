@@ -11,8 +11,6 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
-from urllib.parse import unquote
-
 
 from bridge_config import ANSWER, JOBS as ROOT, REPO
 LIMIT = 100 * 1024**2
@@ -37,6 +35,21 @@ UNSAFE = (getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
           | getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 2))
 
 
+_ORDER = (
+    (".pdf",),
+    (".png", ".jpg", ".jpeg", ".gif", ".webp"),
+    (".docx", ".pptx", ".xlsx", ".ods", ".odt", ".odp"),
+    (".md", ".txt"),
+    (".csv", ".tsv"),
+    (".mp4", ".mp3", ".wav"),
+)
+
+
+def delivery_priority(path):
+    """Choose a single mobile version per basename, independent of link order."""
+    return next((n for n, exts in enumerate(_ORDER) if path.suffix.lower() in exts), len(_ORDER))
+
+
 def _name_ok(name):
     return (isinstance(name, str) and 0 < len(name.encode(errors="replace")) <= 180
             and name.strip(" .") == name and name.casefold() != ANSWER.casefold()
@@ -45,22 +58,12 @@ def _name_ok(name):
             and not BLOCK.search(unicodedata.normalize("NFKC", name)))
 
 
-def _mentions(answer):
-    """Use the target, never the display label, of a Markdown link."""
-    pattern = re.compile(
-        r"!?\[[^\]\r\n]*\]\((<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)"
-        r"|\x60([^\x60\r\n]+)\x60"
-        r'|[「“"]([^」”"\r\n]+)[」”"]|([^\s「」“”"<>【】\[\]\x60，；。！？：、,;*]+)')
-    for match in pattern.finditer(answer):
-        ref = next(field for field in match.groups() if field is not None)
-        if match.group(1):
-            ref = unquote(ref.strip("<>"))
-        yield ref.strip().replace("\\", "/")
-
-
 def _candidates(work, answer):
+    from desktop_phone import outputs, target
+
     seen = set()
-    for token in _mentions(answer[:80000]):
+    for source in outputs(answer):
+        token = target(source).replace("\\", "/")
         if not token or len(token) > 512 or ".." in token.split("/") or "//" in token:
             continue
         p = Path(token)
@@ -71,8 +74,8 @@ def _candidates(work, answer):
         if (p.anchor or not 1 <= len(p.parts) <= 2 or not _name_ok(p.name)
                 or (len(p.parts) == 2 and p.parts[0].casefold() not in FOLDERS)):
             continue
-        if p.name.casefold() not in seen:
-            seen.add(p.name.casefold())
+        if p not in seen:
+            seen.add(p)
             yield work / p
 
 
@@ -111,7 +114,7 @@ def _upload(path):
     return json.loads(result.stdout)
 
 
-def _stage(path, born, end, *, expected_stat=None, plain=False, tag=""):
+def _stage(path, born, end, *, expected_stat=None, plain=False, tag="", verify_copy=None):
     _checked(path.parent, directory=True)
     info = _checked(path)
     if expected_stat is not None and expected_stat != [
@@ -149,6 +152,8 @@ def _stage(path, born, end, *, expected_stat=None, plain=False, tag=""):
             if (info.st_mtime_ns != after.st_mtime_ns or after.st_size != info.st_size
                     or not os.path.samestat(info, _checked(path))):
                 raise ValueError("file changed")
+        if verify_copy:
+            verify_copy(copy, sha.hexdigest())
         receipt = _upload(copy)
         expected = dict(upload_id=receipt["upload_id"], filename=copy.name,
                         sha256=sha.hexdigest(), size=info.st_size)
@@ -158,7 +163,7 @@ def _stage(path, born, end, *, expected_stat=None, plain=False, tag=""):
         return expected
 
 
-def stage_results(jid: str, ok: bool, answer: str, *, labeled=False) -> list[dict]:
+def stage_results(jid: str, ok: bool, answer: str, *, labeled=False, verify_copy=None, on_error=None) -> list[dict]:
     """Best effort. Missing files or a transport error must not discard the text answer."""
     if (ok is not True or not isinstance(jid, str) or not re.fullmatch("[0-9A-F]{6}", jid)
             or not isinstance(answer, str) or not answer.strip()):
@@ -176,14 +181,24 @@ def stage_results(jid: str, ok: bool, answer: str, *, labeled=False) -> list[dic
     except (OSError, RuntimeError, ValueError):
         return []
     results = []
+    groups = {}
     for path in _candidates(work, answer):
-        try:
-            results.append(_stage(path, getattr(job, "st_birthtime_ns", 0), final.st_mtime_ns,
-                                  tag="手机 "+jid if labeled else ""))
-        except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError):
-            continue
-        if len(results) == 2:
+        groups.setdefault(path.stem.casefold(), []).append(path)
+    for variants in groups.values():
+        first_failure = None
+        for path in sorted(variants, key=delivery_priority):
+            try:
+                item = _stage(path, getattr(job, "st_birthtime_ns", 0), final.st_mtime_ns,
+                              tag="手机 "+jid if labeled else "", verify_copy=verify_copy)
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                if first_failure is None:
+                    first_failure = (path.name, exc)
+                continue
+            results.append(item)
             break
+        else:
+            if on_error and first_failure:
+                on_error(*first_failure)
     return results
 
 

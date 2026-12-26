@@ -2,9 +2,30 @@
 
 桌面监听器只读本机 Codex 会话新增的事件。启动前请确认该配置目录中的主会话可以向绑定的 QQ 私聊同步标题、问题、答复及状态。若有不同保密要求，建议单独使用一个 Codex 配置目录。仅使用手机发起的独立任务时，可以完全跳过本节。
 
-1. 按[执行器说明](../mobile_codex/README.md)配置 Windows 环境，使用 `python -I -B mobile_codex/desktop_watch.py` 启动监听器。
-2. 在需要同步的 Codex 主会话所用指令文件中加入以下示例，替换路径占位符。保留已有指令。助手和监听器必须使用相同的 `CODEX_BRIDGE_STATE`。
-3. 在新的主会话中试一次普通二选一问题。确认 QQ 有带标题的选择卡，点击后原会话读取到同一问题的答案。请用无敏感信息的任务做第一次验证。
+按[执行器说明](../mobile_codex/README.md)配置 Windows，在仓库根目录运行 `python -I -B mobile_codex/desktop_watch.py`。监听器和原会话工具须使用相同的 `CODEX_BRIDGE_STATE`。工具从当前进程读取 `CODEX_THREAD_ID` 或 `CODEX_SESSION_ID`，不要手填或更改线程标识。
+
+每组普通问题只选下面一种方式，不要重复发送。登录、凭据、安全确认和系统授权留在原客户端。不要将真实的敏感信息写进题目、选项或答复。
+
+## 双端题卡
+
+适用于需要在 QQ 回答后自动收起电脑题卡的情况。本机需要可用的 Tk 窗口环境。仅在有活动回合的桌面主会话中执行。把示例中的路径换成绝对路径，将问题作为 UTF-8 JSON 通过标准输入交给工具。自由回答题可省略 `options`。
+
+~~~powershell
+$before = $OutputEncoding
+try {
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $question = '{"questions":[{"title":"图表用什么配色？","options":["蓝色","绿色"]}]}'
+    $question | & '<Python 可执行文件绝对路径>' -I -B '<仓库绝对路径>\mobile_codex\desktop_choice.py'
+} finally {
+    $OutputEncoding = $before
+}
+~~~
+
+同一题只接受先写入的有效答案。整组完成后独立窗口会收起，QQ 上的历史消息仍可能可见。等待时保留原进程。只在 `status` 为 `done` 且 `answers` 中的 `idx` 和 `title` 与本次问题逐项相符时读取 `answer`。关闭、断线、冲突、超时或题目不符时不要代选。若明确在发布前返回 `offline`、`no_session` 或 `no_active_turn`，检查监听器和当前会话，或者改用本机原生提问。
+
+## 原生题卡
+
+保留 Codex 原生题卡时，可在主会话指令中加入下列示例。QQ 的答复不能自动关闭原生控件。不要为同一组问题再启动双端题卡。
 
 ~~~text
 仅在本机直接发起的主会话中，需要普通选择或补充信息时，优先用 request_user_input_async 提问。不要重复向 QQ 发消息。

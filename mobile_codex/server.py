@@ -162,19 +162,30 @@ def job_payload(con,job):
         out["prompt"]=old["task"]
     return out
 
-def notice(con, token, route, text, job=None):
+def notice(con, token, route, text, job=None, *, state="new"):
     now = time.time()
-    con.execute("INSERT OR IGNORE INTO notices VALUES(?,?,?,'new',?,?,?)",
-                (token, encode(route), text, now, now, job))
+    con.execute("INSERT OR IGNORE INTO notices VALUES(?,?,?,?,?,?,?)",
+                (token, encode(route), text, state, now, now, job))
 
-def flush():
+def flush(*, receipts=False):
     from qq_adapter import deliver
     # Serialize file publication with SQL state updates. Delivery is idempotent by token.
     with database() as con:
         now = time.time()
+        since = now + 1 if receipts else now - 3
+        # The gateway processes hashed filenames, so expose just the next file of
+        # each job once the previous text/file has a terminal receipt. Insertion
+        # order is the worker's order even across restarts or two concurrent flushes.
         for row in con.execute("""SELECT * FROM notices
             WHERE state='new' OR (state='queued' AND updated<?)
-            ORDER BY created LIMIT 12""", (now-3,)).fetchall():
+            OR (state='queued' AND updated<? AND
+                (token GLOB 'file-*' OR token GLOB 'result-desktop-*'))
+            OR (state='waiting_file' AND rowid IN (
+                SELECT min(rowid) FROM notices
+                WHERE state IN ('new','queued','waiting_file') AND job IS NOT NULL
+                  AND (token='result-'||job OR token GLOB 'file-'||job||'-*')
+                GROUP BY job))
+            ORDER BY created,rowid LIMIT 12""", (since,now-0.75)).fetchall():
             try:
                 state = deliver(row["token"], json.loads(row["route"]), row["body"])
             except Exception as exc:
@@ -189,9 +200,9 @@ def flush():
             con.execute("UPDATE notices SET state=?,updated=? WHERE token=?",
                         (state, now, row["token"]))
 
-def try_flush():
+def try_flush(*, receipts=False):
     try:
-        flush()
+        flush(receipts=receipts)
     except Exception as exc:
         print("mobile outbox",type(exc).__name__,file=sys.stderr,flush=True)
 
@@ -477,14 +488,29 @@ def exchange(msg):
                 route=json.loads(row["route"])
                 outgoing=route
                 text=page(updated)
+                if state=="done" and x.get("files") and route.get("proactive") is not True:
+                    text+="\n未启用主动私聊，附件可能受本条消息回复额度限制。"
                 try:
                     menu=next_menu(con,updated,x,text)
                     if menu: outgoing=dict(route,menu=menu)
                 except (ValueError,TypeError,KeyError,AttributeError,sqlite3.IntegrityError):
                     pass
                 notice(con,"result-"+jid,outgoing,text,jid)
-                for i,item in enumerate(x.get("files",[])[:2]):
-                    notice(con,"file-"+jid+"-"+str(i),dict(route,artifact=item),"文件",jid)
+                # Results without a valid successful completion never authorize attachments.
+                if state=="done" and isinstance(x.get("files"),list):
+                    import artifacts
+                    seen=set()
+                    for i,item in enumerate(x["files"]):
+                        try:
+                            artifacts._validate(item)
+                        except (TypeError,ValueError):
+                            continue
+                        digest=item["sha256"]
+                        if digest in seen:
+                            continue
+                        seen.add(digest)
+                        notice(con,"file-"+jid+"-"+str(i),dict(route,artifact=item),"文件",jid,
+                               state="waiting_file")
             return {"accepted":jid}
         # A disconnected worker reclaims only its own running job. The client keeps
         # a durable execution marker, so a lost response never replays a task.
@@ -503,10 +529,35 @@ def exchange(msg):
                 con.execute("UPDATE jobs SET state='running',started=? WHERE id=?",(now,row["id"]))
         return {"job":job_payload(con,row) if row else None}
 
-def serve():
-    for line in sys.stdin.buffer:
+def _requests(reader):
+    # Large completions arrive as a header and one receipt per bounded frame.
+    # Nothing becomes visible until the complete transaction can be committed.
+    def frame():
+        line=reader.readline(1500001)
         if len(line)>1500000: raise ValueError("oversized request")
+        return line
+    while line:=frame():
         msg=json.loads(line)
+        if "complete_head" in msg:
+            import artifacts
+            if set(msg)!={"worker","complete_head","file_frames"}:
+                raise ValueError("invalid header")
+            count=msg.pop("file_frames")
+            complete=msg.pop("complete_head")
+            if type(count) is not int or count<=0 or not isinstance(complete,dict) or "files" in complete:
+                raise ValueError("invalid file frames")
+            items=[]
+            for _ in range(count):
+                raw=frame()
+                if not raw: raise EOFError("incomplete file receipts")
+                item=json.loads(raw)
+                artifacts._validate(item)
+                items.append(item)
+            msg["complete"]=dict(complete,files=items)
+        yield msg
+
+def serve():
+    for msg in _requests(sys.stdin.buffer):
         result=exchange(msg)
         sys.stdout.buffer.write(encode(result).encode("utf8")+b"\n")
         sys.stdout.buffer.flush()
@@ -518,7 +569,7 @@ def maintenance():
     with database() as con:
         desktop_relay.cleanup(con)
         cutoff=time.time()-30*86400
-        con.execute("DELETE FROM notices WHERE created<? AND state NOT IN ('new','queued')",(cutoff,))
+        con.execute("DELETE FROM notices WHERE created<? AND state NOT IN ('new','queued','waiting_file')",(cutoff,))
         con.execute("DELETE FROM jobs WHERE ended<?",(cutoff,))
         con.execute("DELETE FROM questions WHERE expires<?",(cutoff,))
         con.execute("DELETE FROM previews WHERE expires<?",(time.time(),))

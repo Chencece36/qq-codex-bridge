@@ -163,17 +163,16 @@ def _previous_turn(stream, end):
 
 
 def _summary(text):
-    if not isinstance(text, str) or not text.strip():
-        return ""
-    if len(text)>100000:
-        return "答复过长，请在电脑上查看原文。"
-    # A general reminder about local verification contains no actual code. Keep
-    # this narrow: never make the raw value visible or relax the question filter.
-    text = re.sub(r"验证码(?=(?:仍|均|都|只)?(?:需要|需|应|必须|只能)在(?:电脑|本机|原客户端))","身份验证",text)
-    if _PRIVATE.search(text):
-        return "内容可能涉及隐私，请在电脑上查看原文。"
-    cleaned = render(text)
-    return "内容可能涉及隐私，请在电脑上查看原文。" if _PRIVATE.search(cleaned) else cleaned
+    """A final answer is already user-visible. Preserve it for the bound owner."""
+    return render(text)
+
+
+def _diagnostic(text):
+    # Transport errors and native interaction prompts are not final answers.
+    # These can include private input, so keep those requests in the client.
+    if isinstance(text, str) and _PRIVATE.search(text):
+        return "请在电脑端处理这项系统请求。"
+    return render(text)
 
 
 def _prose(text):
@@ -326,15 +325,19 @@ def _events(rec, state, identity, since, stream=None):
         if kind == "task_complete":
             final = p.get("last_agent_message") or _previous_answer(stream, state.get("final_offset"))
             event, text = _final(final)
-            if (attachments_enabled() and event == "complete" and isinstance(final, str) and len(final) <= 80000
-                    and not _PRIVATE.search(final)):
-                files = desktop_files.select(identity.get("cwd"), final, state.get("started"), stamp)
+            if attachments_enabled() and isinstance(final, str) and final.strip():
+                # Resolve references against the original answer before the phone
+                # copy removes paths. A blocked task has no upload permission.
+                files,notes = desktop_files.plan(identity.get("cwd"), final, state.get("started"),
+                                                stamp, complete=event=="complete")
                 if files:
                     base["files"] = files
+                if notes:
+                    base["file_notes"] = notes
             if not final and state.get("blocked"):
                 event, text = "blocked", "需要你在电脑上处理。"
         elif kind == "error":
-            event, text = "error", _summary(p.get("message")) or "任务发生错误，请在电脑上查看。"
+            event, text = "error", _diagnostic(p.get("message")) or "任务发生错误，请在电脑上查看。"
         else:
             event, text = "aborted", "回合已中止。"
         state.pop("final_offset",None)
@@ -354,7 +357,7 @@ def _events(rec, state, identity, since, stream=None):
         args = _decode(p.get("arguments"))
         message = args.get("message") if isinstance(args, dict) else None
         if isinstance(message, str) and _BLOCKED.search(message):
-            yield dict(base, kind="attention", call_id=cid, text=_summary(message))
+            yield dict(base, kind="attention", call_id=cid, text=_diagnostic(message))
             return
     if channel == "response_item" and kind == "function_call" and str(p.get("name")).split(".")[-1].lower() in _ASK:
         questions, sensitive = _questions(p.get("arguments"))

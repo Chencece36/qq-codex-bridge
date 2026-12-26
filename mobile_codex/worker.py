@@ -82,7 +82,18 @@ class Session:
     def request(self, data):
         request=dict(worker=self.identity,**data) if self.identity is not None else data
         p=json.dumps(request,ensure_ascii=False).encode("utf8")
-        self.proc.stdin.write(p+b"\n")
+        files=request.get("complete",{}).get("files") if self.identity is not None else None
+        if len(p) + 1 > 1500000 and files:
+            # Keep ordinary completions wire-compatible. The VPS accepts all
+            # frames together or none, so reconnects can retry the entire job.
+            head=dict(request["complete"])
+            head.pop("files")
+            header=dict(worker=self.identity,complete_head=head,file_frames=len(files))
+            self.proc.stdin.write(json.dumps(header,ensure_ascii=False).encode("utf8")+b"\n")
+            for item in files:
+                self.proc.stdin.write(json.dumps(item,ensure_ascii=False).encode("utf8")+b"\n")
+        else:
+            self.proc.stdin.write(p+b"\n")
         self.proc.stdin.flush()
         response=self.responses.get(timeout=40)
         if not response: raise ConnectionError("SSH closed")
@@ -100,6 +111,12 @@ def validate(job):
     if (not isinstance(job,dict) or not re.fullmatch('[0-9A-F]{6}',job.get("id",""))
         or not isinstance(job.get('prompt'),str) or not 1<=len(job["prompt"])<=8000):
         raise ValueError("bad job")
+
+def _phone_result(answer, notes=()):
+    from desktop_phone import present
+    text = present(answer, notes) or "没有可在 QQ 显示的正文。"
+    return text[:80000] + ("\n完整答复见本机目录。" if len(text) > 80000 else "")
+
 
 def execute(job,run):
     validate(job)
@@ -123,13 +140,24 @@ def execute(job,run):
         except Exception as e:
             log("runner "+type(e).__name__)
             ok,answer=False,"本机执行器异常，未重复执行。请检查电脑上的任务目录。"
-        result={"id":jid,"ok":bool(ok),"text":answer[:80000]+("\n完整答复见本机目录。" if len(answer)>80000 else "")}
+        # Only the phone copy is cleaned. The local receipt must match the source exactly.
+        result={"id":jid,"ok":bool(ok),"text":_phone_result(answer)}
         if ok and extra and isinstance(extra[0],list): result["rank"]=extra[0]
     save(marker,result)
     if result["ok"] and attachments_enabled():
         try:
-            import artifacts
-            result["files"]=artifacts.stage_results(jid,True,answer,labeled=True)
+            import artifacts, desktop_files, desktop_media, desktop_phone
+            notes = []
+
+            def failed(name, error):
+                safe = desktop_phone.filename(name) or "附件"
+                notes.append(f"{safe} 未发送，{desktop_files._stage_reason(error)}。")
+
+            result["files"] = artifacts.stage_results(
+                jid, True, answer, labeled=True, verify_copy=desktop_media.validate, on_error=failed
+            )
+            if notes:
+                result["text"] = _phone_result(answer, notes)
             save(marker,result)
         except Exception as e:
             log("attachment stage "+type(e).__name__)
@@ -227,7 +255,7 @@ class Worker:
             return 10
         self.last_ready=True
         reply=session.request({})
-        if not reply.get("job"): return 6
+        if not reply.get("job"): return 1 if reply.get("draining") else 6
         job=reply["job"]
         validate(job)
         self.job=job["id"]

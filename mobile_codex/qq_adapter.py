@@ -192,6 +192,9 @@ def deliver(token, route, text):
             return "queued"
         if route.get("artifact"):
             import artifacts
-            value["bubbles"]=[artifacts.bubble(route["artifact"],home)]
+            try:
+                value["bubbles"]=[artifacts.bubble(route["artifact"],home)]
+            except (ValueError, TypeError, KeyError, FileNotFoundError):
+                return "failed"
         _publish(path, value)
         return "queued"

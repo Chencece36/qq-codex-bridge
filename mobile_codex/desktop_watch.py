@@ -14,6 +14,8 @@ sys.path.insert(0, str(HERE))
 import worker
 from desktop_text import messages
 import desktop_files
+import desktop_phone
+import subprocess
 from task_labels import desktop_label
 from bridge_config import attachments_enabled
 
@@ -43,15 +45,6 @@ def project(cwd):
     return "电脑 Codex" if not name or SENSITIVE.search(name) or name.lower()=="codex" else "Codex · "+name[:30]
 
 
-def safe_body(value):
-    if not isinstance(value, str) or not value.strip():
-        return ""
-    # Check the entire result before splitting so a secret cannot straddle two messages.
-    if SENSITIVE.search(value) or re.search(r"(?i)https?://|[a-z]:[\\/]|(?:^|\s)/(?:home|users|mnt)/|\x60{3}", value):
-        return "内容可能涉及隐私，请在电脑上查看原文。"
-    return value.strip()
-
-
 def minutes(root):
     try:
         n = int((root/"stall-minutes.txt").read_text("utf-8-sig").strip())
@@ -71,6 +64,43 @@ def log(root, msg):
             file.write(time.strftime("%Y-%m-%d %H:%M:%S ")+msg+"\n")
     except OSError:
         pass
+
+
+class Wakeup:
+    """A process-local-session Windows event. It carries no data or authority."""
+    def __init__(self, root):
+        self.handle=None
+        if sys.platform!="win32":
+            return
+        import ctypes
+        from ctypes import wintypes as w
+        k=ctypes.WinDLL("kernel32",use_last_error=True)
+        k.CreateEventW.argtypes=[w.LPVOID,w.BOOL,w.BOOL,w.LPCWSTR]
+        k.CreateEventW.restype=w.HANDLE
+        k.WaitForSingleObject.argtypes=[w.HANDLE,w.DWORD]
+        k.WaitForSingleObject.restype=w.DWORD
+        for fn in (k.CloseHandle,k.SetEvent):
+            fn.argtypes=[w.HANDLE]
+            fn.restype=w.BOOL
+        self.kernel=k
+        name="Local\\CodexQQ."+key(str(Path(root).resolve()).casefold())[:24]
+        self.handle=k.CreateEventW(None,False,False,name)
+
+    def signal(self):
+        return bool(self.handle and self.kernel.SetEvent(self.handle))
+
+    def wait(self,seconds):
+        if self.handle:
+            rc=self.kernel.WaitForSingleObject(self.handle,int(seconds*1000))
+            if rc in (0,258):
+                return rc==0
+        time.sleep(seconds)
+        return False
+
+    def close(self):
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle=None
 
 
 class Monitor:
@@ -104,9 +134,11 @@ class Monitor:
         self.db.execute("INSERT OR IGNORE INTO outgoing VALUES(?,?,?,?)",
                         (event,json.dumps(msg,ensure_ascii=False),now,now))
 
-    def report(self, kind, event, sid, now, heading, body):
+    def report(self, kind, event, sid, now, heading, body, notes=()):
+        # Apply this only to the owner notification, before ordered pagination.
+        body=desktop_phone.present(body or "",notes)
         previous=None
-        for number,text in enumerate(messages(heading,safe_body(body)),1):
+        for number,text in enumerate(messages(heading,body),1):
             token=event if number==1 else key(event,"page",number)
             self.enqueue(kind,token,sid,now,text=text)
             if previous:
@@ -187,10 +219,11 @@ class Monitor:
             status={"complete":"已完成","blocked":"需要你处理","error":"执行出错","aborted":"已中断"}[kind]
             parent=key(sid,turn,"end")
             last=self.report("done" if kind=="complete" else "blocked",parent,
-                             sid,now,f"{label} · {status}",e.get("text"))
-            if (attachments_enabled() and kind=="complete" and e.get("files") and last and e.get("text")
-                    and safe_body(e["text"])==e["text"].strip()
-                    and "请在电脑上查看原文" not in e["text"]):
+                             sid,now,f"{label} · {status}",e.get("text"),e.get("file_notes",()))
+            if (attachments_enabled() and kind=="complete" and e.get("files") and last
+                    and e.get("text") and not desktop_phone._ASSIGN.search(e["text"])
+                    and not desktop_phone._CRED.search(e["text"])
+                    and not SENSITIVE.fullmatch(e["text"].strip())):
                 desktop_files.schedule(self.db,parent,key(sid),last,e["files"],now)
 
     def ingest(self, events, now=None):
@@ -233,6 +266,7 @@ class Monitor:
         if kind=="file" and not attachments_enabled():
             with self.db as db:
                 db.execute("DELETE FROM outgoing WHERE event=?", (event,))
+                db.execute("DELETE FROM pending_files WHERE event=?", (event,))
                 db.execute("INSERT OR IGNORE INTO settled VALUES(?, 'file', 'disabled', ?)", (event,time.time()))
             return
         response=conn.request(request)
@@ -242,6 +276,13 @@ class Monitor:
         if response.get("error") in ("relay_unavailable","parent_pending"):
             raise ConnectionError("relay unavailable")
         with self.db as db:
+            # The desktop may have closed this question while the poll was in
+            # flight. Never let that stale response replace the close request.
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            live=db.execute("SELECT request FROM outgoing WHERE event=?",(event,)).fetchone()
+            if live is None or live["request"]!=row["request"]:
+                return
             code=response.get("delivery") if response.get("ok") else "invalid"
             if kind=="close":
                 code="closed"
@@ -263,8 +304,13 @@ class Monitor:
                 code="answered"
             elif not response.get("closed") or code in ("queued","new"):
                 poll={"event":event,"type":"poll","thread":request["thread"]}
+                fast = db.execute(
+                    "SELECT 1 FROM local_questions WHERE event=? AND substr(call_id,1,7)='dualui_'",
+                    (event,)).fetchone() or db.execute(
+                    "SELECT 1 FROM pending_files WHERE event=? OR parent=? LIMIT 1",
+                    (event,event)).fetchone()
                 db.execute("UPDATE outgoing SET request=?,due=? WHERE event=?",
-                           (json.dumps(poll),now+2,event))
+                           (json.dumps(poll),now+(0.85 if fast else 2),event))
                 if kind!="poll": log(self.root,kind+" queued "+event[:8])
                 return
             else:
@@ -272,6 +318,8 @@ class Monitor:
             db.execute("DELETE FROM outgoing WHERE event=?",(event,))
             db.execute("DELETE FROM page_order WHERE event=?",(event,))
             db.execute("INSERT OR REPLACE INTO settled VALUES(?,?,?,?)",(event,kind,code,now))
+            if kind in ("file","poll"):
+                desktop_files.finish(db,event,code,response,now)
             log(self.root,f"{kind} {code} {event[:8]}")
 
 
@@ -283,6 +331,15 @@ def overview(db):
             r["project"].startswith("【桌面 ") and not SENSITIVE.search(r["project"])]
 
 
+def _disconnect(root, connection):
+    # An SSH process can still be winding down after kill(). The durable queue
+    # keeps the original event ID until a fresh connection sees its receipt.
+    try:
+        connection.close()
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        log(root, "ssh close " + type(exc).__name__)
+
+
 def run(root=HOME):
     from desktop_events import Reader
     monitor=Monitor(root)
@@ -291,20 +348,25 @@ def run(root=HOME):
         with monitor.db as db:
             db.execute("DELETE FROM pending_files")
     reader=Reader(root)
+    wake=Wakeup(root)
     connection=None
-    retry=last_send=0
+    retry=busy_retry=last_send=0
     snapshot=None
     refresh=0
     backoff=2
     log(root,"started")
     while True:
+        scan_started=time.time()
         events=reader.poll(commit=False)
-        monitor.ingest(events)
+        monitor.ingest(events,scan_started)
         reader.commit()
         if transfers:
             transfers.tick(monitor.db,lambda msg: log(root,msg))
         now=time.monotonic()
-        if now>=retry:
+        # A notification arriving during a long, idle reconnect delay should
+        # not have to wait for the next task panel refresh.
+        if now>=retry or (now>=busy_retry and monitor.due() is not None):
+            retry=busy_retry=0
             try:
                 for _ in range(8):
                     row=monitor.due()
@@ -319,19 +381,28 @@ def run(root=HOME):
                     response=connection.request(dict(type="overview",tasks=current))
                     if not response.get("ok"):
                         log(root,"overview unavailable")
+                    if response.get("ok"): backoff=2
                     snapshot=current
                     refresh=now+45
                     last_send=time.monotonic()
                 if connection and now-last_send>90:
-                    connection.close()
+                    _disconnect(root, connection)
                     connection=None
             except Exception as exc:
                 log(root,"retry "+type(exc).__name__)
-                if connection: connection.close()
+                if connection: _disconnect(root, connection)
                 connection=None
-                retry=time.monotonic()+backoff
+                failed_at=time.monotonic()
+                retry=failed_at+backoff
+                busy_retry=failed_at+10
                 backoff=min(60,2*backoff)
-        time.sleep(2)
+        # Keep idle costs unchanged. Wake more promptly while a linked card is open.
+        pending=monitor.db.execute("""SELECT 1 FROM local_questions WHERE status='pending'
+                                   AND expires>? AND substr(call_id,1,7)='dualui_' LIMIT 1""",(time.time(),)).fetchone()
+        # Only poll more promptly while there is actionable attachment work.
+        sending=transfers and (transfers.active or monitor.db.execute(
+            "SELECT 1 FROM pending_files WHERE due<=? LIMIT 1",(time.time(),)).fetchone())
+        wake.wait(0.45 if pending or sending else 2)
 
 
 def main():
